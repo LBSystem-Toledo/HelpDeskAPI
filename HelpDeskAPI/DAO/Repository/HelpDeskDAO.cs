@@ -2,14 +2,10 @@
 using HelpDeskAPI.DAO.Interface;
 using HelpDeskAPI.Models;
 using HelpDeskAPI.Utils;
-using Microsoft.Extensions.Configuration;
-using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
-using System.Net.Http;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -22,14 +18,16 @@ namespace HelpDeskAPI.DAO.Repository
 
     public class HelpDeskDAO : IHelpDesk
     {
-        readonly IConfiguration _config;
-        public HelpDeskDAO(IConfiguration config) { _config = config; }
+        readonly string connCrm = Environment.GetEnvironmentVariable("DB_CONN_CRM");
+        readonly string connBaseRdc = Environment.GetEnvironmentVariable("DB_CONN_BASE_RDC");
+        readonly string connLbSystem = Environment.GetEnvironmentVariable("DB_CONN_LBSYSTEM");
+        readonly string connLbSystemBrasil = Environment.GetEnvironmentVariable("DB_CONN_LBSYSTEMBRASIL");
 
         public async Task<TChaveLic> CalcularSerial(string cnpj_cliente,
                                                     string dt_servidor,
                                                     int diasvalidade)
         {
-            TChaveLic retorno = new TChaveLic();
+            TChaveLic retorno = new();
             string msg = string.Empty;
             try
             {
@@ -40,70 +38,68 @@ namespace HelpDeskAPI.DAO.Repository
                     .AppendLine("inner join TB_PARCEIRO b")
                     .AppendLine("on a.IDPARCEIRO = b.IDPARCEIRO")
                     .AppendLine("where isnull(a.INATIVO, 0) = 0")
-                    .AppendLine("and dbo.FVALIDA_NUMEROS(a.NRDOC) in(" + cnpj_cliente + ")");
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoCRM")))
+                    .AppendLine("and dbo.FVALIDA_NUMEROS(a.NRDOC) in(@cnpj_cliente)");
+                using TConexao conexao = new(connCrm);
+                if (await conexao.OpenConnectionAsync())
                 {
-                    if (await conexao.OpenConnectionAsync())
+                    var cliente = await conexao._conexao.QueryFirstOrDefaultAsync<Cliente>(sql.ToString(), new { cnpj_cliente });
+                    if (cliente != null)
                     {
-                        var cliente = await conexao._conexao.QueryFirstOrDefaultAsync<Cliente>(sql.ToString());
-                        if (cliente != null)
+                        //Verificar financeiro em aberto
+                        sql.Clear();
+                        sql.AppendLine("select 1 from vtb_fin_parcela a ");
+                        sql.AppendLine("inner join vtb_fin_clifor b ");
+                        sql.AppendLine("on a.cd_clifor = b.cd_clifor ");
+                        sql.AppendLine("inner join tb_fin_duplicata c ");
+                        sql.AppendLine("on a.cd_empresa = c.cd_empresa ");
+                        sql.AppendLine("and a.nr_lancto = c.nr_lancto ");
+                        sql.AppendLine("where isnull(c.st_registro, 'A') <> 'C' ");
+                        sql.AppendLine("and isnull(a.st_registro, 'A') in('A', 'P') ");
+                        sql.AppendLine("and convert(datetime, floor(convert(decimal(30,10), dateadd(day, 5, a.dt_vencto)))) < convert(datetime, floor(convert(decimal(30,10), getdate()))) ");
+                        sql.AppendLine("and REPLACE(REPLACE(REPLACE(REPLACE(case when b.tp_pessoa = 'F' then b.nr_cpf else b.nr_cgc end, ',',''), '.', ''), '/', ''), '-', '') = @cnpj_cliente");
+                        using (TConexao conexaoLB = new(cliente.DocParceiro.SoNumero().Equals("33417083000178") ? connLbSystem : connLbSystemBrasil))
                         {
-                            //Verificar financeiro em aberto
-                            sql.Clear();
-                            sql.AppendLine("select 1 from vtb_fin_parcela a ");
-                            sql.AppendLine("inner join vtb_fin_clifor b ");
-                            sql.AppendLine("on a.cd_clifor = b.cd_clifor ");
-                            sql.AppendLine("inner join tb_fin_duplicata c ");
-                            sql.AppendLine("on a.cd_empresa = c.cd_empresa ");
-                            sql.AppendLine("and a.nr_lancto = c.nr_lancto ");
-                            sql.AppendLine("where isnull(c.st_registro, 'A') <> 'C' ");
-                            sql.AppendLine("and isnull(a.st_registro, 'A') in('A', 'P') ");
-                            sql.AppendLine("and convert(datetime, floor(convert(decimal(30,10), dateadd(day, 5, a.dt_vencto)))) < convert(datetime, floor(convert(decimal(30,10), getdate()))) ");
-                            sql.AppendLine("and REPLACE(REPLACE(REPLACE(REPLACE(case when b.tp_pessoa = 'F' then b.nr_cpf else b.nr_cgc end, ',',''), '.', ''), '/', ''), '-', '') = '" + cliente.NrDoc.SoNumero() + "'");
-                            using (TConexao conexaoLB = new TConexao(_config.GetConnectionString(cliente.DocParceiro.SoNumero())))
-                            {
-                                if (await conexaoLB.OpenConnectionAsync())
-                                    retorno.Status = await conexaoLB._conexao.ExecuteScalarAsync<string>(sql.ToString());
-                                else retorno.Status = "8";
-                            }
-                            //Calcular chave de acesso
-                            if (string.IsNullOrEmpty(retorno.Status))
-                            {
-                                if (diasvalidade > 0)
-                                    retorno.Qt_diasvalidade = Convert.ToDouble(diasvalidade);
-                                else
-                                {
-                                    retorno.Qt_diasvalidade = Convert.ToDouble(cliente.Qt_diasvalidadelic);
-                                    if (retorno.Qt_diasvalidade.Equals(0))
-                                        retorno.Qt_diasvalidade = 30;
-                                }
-                                if (!cliente.Dt_licenca.HasValue)
-                                    retorno.Dt_licenca = dt_servidor;
-                                else
-                                {
-                                    DateTime dt_lic = cliente.Dt_licenca.Value;
-                                    if (dt_lic.AddDays(retorno.Qt_diasvalidade - 5).Date < DateTime.Now.Date)
-                                        retorno.Dt_licenca = cliente.Dt_licenca.Value.AddDays(retorno.Qt_diasvalidade).ToString("dd/MM/yyyy");
-                                    else retorno.Dt_licenca = cliente.Dt_licenca.Value.ToString("dd/MM/yyyy");
-                                }
-                                retorno.Nr_seqlic = new Random().Next(9999);
-                                retorno.Chave = new Cryptography.Cryptography().GerarChaveAliance(cliente.NrDoc.SoNumero(),
-                                                                                                  Convert.ToDouble(retorno.Nr_seqlic),
-                                                                                                  new DateTime(int.Parse(retorno.Dt_licenca.Substring(6, 4)), int.Parse(retorno.Dt_licenca.Substring(3, 2)), int.Parse(retorno.Dt_licenca.Substring(0, 2))),
-                                                                                                  retorno.Qt_diasvalidade);
-                                retorno.Status = "0";
-                                DynamicParameters p = new DynamicParameters();
-                                p.Add("@dt_licenca", new DateTime(int.Parse(retorno.Dt_licenca.Substring(6, 4)), int.Parse(retorno.Dt_licenca.Substring(3, 2)), int.Parse(retorno.Dt_licenca.Substring(0, 2))),
-                                    dbType: DbType.DateTime);
-                                p.Add("@p_nr_seqlic", retorno.Nr_seqlic, dbType: DbType.Int32);
-                                p.Add("@id_cliente", cliente.IdCliente, dbType: DbType.Decimal);
-                                await conexao._conexao.ExecuteAsync("update tb_cliente set DTLICENCA = @dt_licenca, NRSEQLIC = @p_nr_seqlic where IDCLIENTE = @id_cliente", p);
-                            }
+                            if (await conexaoLB.OpenConnectionAsync())
+                                retorno.Status = await conexaoLB._conexao.ExecuteScalarAsync<string>(sql.ToString(), new { cnpj_cliente = cliente.NrDoc.SoNumero() });
+                            else retorno.Status = "8";
                         }
-                        else retorno.Status = "2";//Cliente inativo
+                        //Calcular chave de acesso
+                        if (string.IsNullOrEmpty(retorno.Status))
+                        {
+                            if (diasvalidade > 0)
+                                retorno.Qt_diasvalidade = Convert.ToDouble(diasvalidade);
+                            else
+                            {
+                                retorno.Qt_diasvalidade = Convert.ToDouble(cliente.Qt_diasvalidadelic);
+                                if (retorno.Qt_diasvalidade.Equals(0))
+                                    retorno.Qt_diasvalidade = 30;
+                            }
+                            if (!cliente.Dt_licenca.HasValue)
+                                retorno.Dt_licenca = dt_servidor;
+                            else
+                            {
+                                DateTime dt_lic = cliente.Dt_licenca.Value;
+                                if (dt_lic.AddDays(retorno.Qt_diasvalidade - 5).Date < DateTime.Now.Date)
+                                    retorno.Dt_licenca = cliente.Dt_licenca.Value.AddDays(retorno.Qt_diasvalidade).ToString("dd/MM/yyyy");
+                                else retorno.Dt_licenca = cliente.Dt_licenca.Value.ToString("dd/MM/yyyy");
+                            }
+                            retorno.Nr_seqlic = new Random().Next(9999);
+                            retorno.Chave = new Cryptography.Cryptography().GerarChaveAliance(cliente.NrDoc.SoNumero(),
+                                                                                              Convert.ToDouble(retorno.Nr_seqlic),
+                                                                                              new DateTime(int.Parse(retorno.Dt_licenca.Substring(6, 4)), int.Parse(retorno.Dt_licenca.Substring(3, 2)), int.Parse(retorno.Dt_licenca.Substring(0, 2))),
+                                                                                              retorno.Qt_diasvalidade);
+                            retorno.Status = "0";
+                            DynamicParameters p = new();
+                            p.Add("@dt_licenca", new DateTime(int.Parse(retorno.Dt_licenca.Substring(6, 4)), int.Parse(retorno.Dt_licenca.Substring(3, 2)), int.Parse(retorno.Dt_licenca.Substring(0, 2))),
+                                dbType: DbType.DateTime);
+                            p.Add("@p_nr_seqlic", retorno.Nr_seqlic, dbType: DbType.Int32);
+                            p.Add("@id_cliente", cliente.IdCliente, dbType: DbType.Decimal);
+                            await conexao._conexao.ExecuteAsync("update tb_cliente set DTLICENCA = @dt_licenca, NRSEQLIC = @p_nr_seqlic where IDCLIENTE = @id_cliente", p);
+                        }
                     }
-                    else retorno.Status = "3";//Cliente não encontrado
+                    else retorno.Status = "2";//Cliente inativo
                 }
+                else retorno.Status = "3";//Cliente não encontrado
             }
             catch (Exception ex) { retorno.Status = "9|" + ex.Message.Trim(); }
             return retorno;
@@ -114,7 +110,7 @@ namespace HelpDeskAPI.DAO.Repository
             IDbTransaction t = null;
             try
             {
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoHelp")))
+                using (TConexao conexao = new TConexao(connBaseRdc))
                 {
                     if (await conexao.OpenConnectionAsync())
                     {
@@ -212,7 +208,7 @@ namespace HelpDeskAPI.DAO.Repository
                 }
                 if (!string.IsNullOrWhiteSpace(St_rdc))
                     sql.AppendLine(cond + " st_rdc = '" + St_rdc.Trim() + "'");
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoHelp")))
+                using (TConexao conexao = new TConexao(connBaseRdc))
                 {
                     if (await conexao.OpenConnectionAsync())
                     {
@@ -235,7 +231,7 @@ namespace HelpDeskAPI.DAO.Repository
                 Id_rdc = Id_rdc.Replace("IFEM", "-");
             try
             {
-                StringBuilder sql = new StringBuilder();
+                StringBuilder sql = new();
                 sql.AppendLine("select convert(varchar(255), ID_RDC) as ID_RDC, DS_RDC, ")
                     .AppendLine("Modulo, Ident, NM_Classe, Versao, Code_Report,  ST_RDC ")
                     .AppendLine("FROM TB_BIN_RDC ");
@@ -262,7 +258,7 @@ namespace HelpDeskAPI.DAO.Repository
                 }
                 if (!string.IsNullOrWhiteSpace(St_rdc))
                     sql.AppendLine(cond + " st_rdc = '" + St_rdc.Trim() + "'");
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoHelp")))
+                using (TConexao conexao = new TConexao(connBaseRdc))
                 {
                     if (await conexao.OpenConnectionAsync())
                     {
@@ -354,7 +350,7 @@ namespace HelpDeskAPI.DAO.Repository
                 }
                 if (NaoBuscarRelClasse)
                     sql.AppendLine(cond + " isnull(nm_classe, '') = ''");
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoHelp")))
+                using (TConexao conexao = new TConexao(connBaseRdc))
                 {
                     if (await conexao.OpenConnectionAsync())
                         return await conexao._conexao.QueryAsync<TRegistro_Cad_RDC>(sql.ToString());
@@ -373,7 +369,7 @@ namespace HelpDeskAPI.DAO.Repository
                     .AppendLine("NM_Classe, Versao, Code_Report,  ST_RDC ")
                     .AppendLine("FROM TB_BIN_RDC ")
                     .AppendLine("where id_rdc = '" + Id_rdc.Trim() + "'");
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoHelp")))
+                using (TConexao conexao = new TConexao(connBaseRdc))
                 {
                     if (await conexao.OpenConnectionAsync())
                     {
@@ -428,7 +424,7 @@ namespace HelpDeskAPI.DAO.Repository
             IDbTransaction t = null;
             try
             {
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoHelp")))
+                using (TConexao conexao = new TConexao(connBaseRdc))
                 {
                     if (await conexao.OpenConnectionAsync())
                     {
@@ -463,7 +459,7 @@ namespace HelpDeskAPI.DAO.Repository
             IDbTransaction t = null;
             try
             {
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoHelp")))
+                using (TConexao conexao = new TConexao(connBaseRdc))
                 {
                     if (await conexao.OpenConnectionAsync())
                     {
@@ -536,46 +532,44 @@ namespace HelpDeskAPI.DAO.Repository
                     .AppendLine("on a.IDPARCEIRO = b.IDPARCEIRO")
                     .AppendLine("where isnull(a.INATIVO, 0) = 0")
                     .AppendLine($"and dbo.FVALIDA_NUMEROS(a.NRDOC) in({doc})");
-                using (TConexao conexao = new TConexao(_config.GetConnectionString("conexaoCRM")))
+                using TConexao conexao = new(connCrm);
+                if (await conexao.OpenConnectionAsync())
                 {
-                    if (await conexao.OpenConnectionAsync())
+                    string docparceiro = await conexao._conexao.ExecuteScalarAsync<string>(sql.ToString());
+                    if (!string.IsNullOrWhiteSpace(docparceiro))
                     {
-                        string docparceiro = await conexao._conexao.ExecuteScalarAsync<string>(sql.ToString());
-                        if (!string.IsNullOrWhiteSpace(docparceiro))
+                        sql = new StringBuilder();
+                        sql.AppendLine("select a.DT_Emissao, b.DT_Vencto, b.Vl_Atual, c.NossoNumero, g.cd_banco, c.pdf_boleto")
+                            .AppendLine("from TB_FIN_Duplicata a")
+                            .AppendLine("inner join VTB_FIN_PARCELA b")
+                            .AppendLine("on a.CD_Empresa = b.CD_Empresa")
+                            .AppendLine("and a.Nr_Lancto = b.Nr_Lancto")
+                            .AppendLine("and ISNULL(a.ST_Registro, 'A') <> 'C'")
+                            .AppendLine("and ISNULL(b.ST_Registro, 'A') in('A', 'P')")
+                            .AppendLine("left join TB_COB_Titulo c")
+                            .AppendLine("on b.CD_Empresa = c.CD_Empresa")
+                            .AppendLine("and b.Nr_Lancto = c.Nr_Lancto")
+                            .AppendLine("and b.CD_Parcela = c.CD_Parcela")
+                            .AppendLine("inner join VTB_FIN_CLIFOR d")
+                            .AppendLine("on a.CD_Clifor = d.CD_Clifor")
+                            .AppendLine("inner join TB_FIN_TPDuplicata e")
+                            .AppendLine("on a.TP_Duplicata = e.TP_Duplicata")
+                            .AppendLine("and e.TP_MOV = 'R'")
+                            .AppendLine("inner join TB_COB_CfgBanco f")
+                            .AppendLine("on c.id_config = f.id_config")
+                            .AppendLine("inner join TB_FIN_ContaGer g")
+                            .AppendLine("on f.cd_contager = g.cd_contager")
+                            .AppendLine($"where dbo.FVALIDA_NUMEROS(case when d.TP_Pessoa = 'F' then d.NR_CPF else d.NR_CGC end) in({doc})");
+                        using (TConexao con = new TConexao(docparceiro.SoNumero().Equals("33417083000178") ? connLbSystem : connLbSystemBrasil))
                         {
-                            sql = new StringBuilder();
-                            sql.AppendLine("select a.DT_Emissao, b.DT_Vencto, b.Vl_Atual, c.NossoNumero, g.cd_banco, c.pdf_boleto")
-                                .AppendLine("from TB_FIN_Duplicata a")
-                                .AppendLine("inner join VTB_FIN_PARCELA b")
-                                .AppendLine("on a.CD_Empresa = b.CD_Empresa")
-                                .AppendLine("and a.Nr_Lancto = b.Nr_Lancto")
-                                .AppendLine("and ISNULL(a.ST_Registro, 'A') <> 'C'")
-                                .AppendLine("and ISNULL(b.ST_Registro, 'A') in('A', 'P')")
-                                .AppendLine("left join TB_COB_Titulo c")
-                                .AppendLine("on b.CD_Empresa = c.CD_Empresa")
-                                .AppendLine("and b.Nr_Lancto = c.Nr_Lancto")
-                                .AppendLine("and b.CD_Parcela = c.CD_Parcela")
-                                .AppendLine("inner join VTB_FIN_CLIFOR d")
-                                .AppendLine("on a.CD_Clifor = d.CD_Clifor")
-                                .AppendLine("inner join TB_FIN_TPDuplicata e")
-                                .AppendLine("on a.TP_Duplicata = e.TP_Duplicata")
-                                .AppendLine("and e.TP_MOV = 'R'")
-                                .AppendLine("inner join TB_COB_CfgBanco f")
-                                .AppendLine("on c.id_config = f.id_config")
-                                .AppendLine("inner join TB_FIN_ContaGer g")
-                                .AppendLine("on f.cd_contager = g.cd_contager")
-                                .AppendLine($"where dbo.FVALIDA_NUMEROS(case when d.TP_Pessoa = 'F' then d.NR_CPF else d.NR_CGC end) in({doc})");
-                            using (TConexao con = new TConexao(_config.GetConnectionString(docparceiro.SoNumero())))
-                            {
-                                if (await con.OpenConnectionAsync())
-                                    return await con._conexao.QueryAsync<Boleto>(sql.ToString());
-                                else return null;
-                            }
+                            if (await con.OpenConnectionAsync())
+                                return await con._conexao.QueryAsync<Boleto>(sql.ToString());
+                            else return null;
                         }
-                        else return null;
                     }
                     else return null;
                 }
+                else return null;
             }
             catch { return null; }
         }
