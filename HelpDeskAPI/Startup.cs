@@ -21,7 +21,8 @@ namespace HelpDeskAPI
         // This method gets called by the runtime. Use this method to add services to the container.
         public void ConfigureServices(IServiceCollection services)
         {
-            services.AddSingleton<IHelpDesk, HelpDeskDAO>();
+            services.AddScoped<IHelpDesk, HelpDeskDAO>();
+            services.AddScoped<IAuth, AuthRepository>();
             services.AddControllers();
             services.AddSwaggerGen(c =>
             {
