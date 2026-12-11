@@ -170,7 +170,7 @@ namespace HelpDeskAPI.DAO.Repository
             }
         }
 
-        public async Task LiberarIpTemporarioAsync(IPAddress remoteIp)
+        public async Task LiberarIpTemporarioAsync(IPAddress? remoteIp, string? nomeBanco = null, string? loginOperador = null)
         {
             try
             {
@@ -185,15 +185,34 @@ namespace HelpDeskAPI.DAO.Repository
                 if (IPAddress.IsLoopback(remoteIp) || !IPAddress.TryParse(ipSeguro, out _))
                     return;
 
+                string infoRaw = $"{nomeBanco?.Trim()}|{loginOperador?.Trim()}";
+                string comentario = System.Text.RegularExpressions.Regex.Replace(infoRaw, @"[^a-zA-Z0-9_|.-]", "");
+                if (comentario.Length > 64)
+                    comentario = comentario.Substring(0, 64);
+
                 var psi = new ProcessStartInfo
                 {
                     FileName = "/usr/bin/sudo",
-                    Arguments = $"/usr/sbin/ipset add clientes_ativos {ipSeguro} timeout 43200 -exist",
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+
+                psi.ArgumentList.Add("/usr/sbin/ipset");
+                psi.ArgumentList.Add("add");
+                psi.ArgumentList.Add("clientes_ativos");
+                psi.ArgumentList.Add(ipSeguro);
+                psi.ArgumentList.Add("timeout");
+                psi.ArgumentList.Add("43200");
+
+                if (!string.IsNullOrWhiteSpace(comentario) && comentario != "|")
+                {
+                    psi.ArgumentList.Add("comment");
+                    psi.ArgumentList.Add(comentario);
+                }
+
+                psi.ArgumentList.Add("-exist");
 
                 using var process = Process.Start(psi);
                 if (process != null)

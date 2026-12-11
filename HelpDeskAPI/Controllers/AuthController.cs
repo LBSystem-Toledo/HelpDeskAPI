@@ -31,7 +31,7 @@ namespace HelpDeskAPI.Controllers
 
                 var ipCliente = ObterIpCliente();
                 var response = await auth.AutenticarErp(request, ipCliente?.ToString());
-                await auth.LiberarIpTemporarioAsync(ipCliente);
+                await auth.LiberarIpTemporarioAsync(ipCliente, request.NomeBanco, request.LoginOperador);
 
                 return Ok(response);
             }
@@ -53,7 +53,7 @@ namespace HelpDeskAPI.Controllers
                 var response = await auth.AutenticarPrinter(request);
 
                 // Libera o IP real do restaurante no ipset por 12 horas
-                await auth.LiberarIpTemporarioAsync(ObterIpCliente());
+                await auth.LiberarIpTemporarioAsync(ObterIpCliente(), request.NomeBanco, "PRINTER RESTAURANTE");
 
                 return Ok(response);
             }
