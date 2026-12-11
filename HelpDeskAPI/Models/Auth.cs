@@ -5,11 +5,22 @@
         public string NomeBanco { get; set; } = string.Empty;
         public string LoginOperador { get; set; } = string.Empty;
         public string SenhaOperador { get; set; } = string.Empty;
+        public string HashTerminal { get; set; } = string.Empty;
+        public string SerialLegado { get; set; } = string.Empty;
     }
+
+    public class AuthPrinterRequest
+    {
+        public string NomeBanco { get; set; } = string.Empty;
+        public string Cnpj { get; set; } = string.Empty;
+    }
+
 
     public class AuthErpResponse
     {
         public string LoginSQL { get; set; } = string.Empty;
         public string SenhaSQL { get; set; } = string.Empty;
+        public string ChaveDados { get; set; } = string.Empty; // Chave AES exclusiva daquele cliente
+        public bool EhSuporte { get; set; } = false;
     }
 }

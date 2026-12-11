@@ -2,6 +2,8 @@
 using HelpDeskAPI.Models;
 using Microsoft.AspNetCore.Mvc;
 using System;
+using System.Linq;
+using System.Net;
 using System.Threading.Tasks;
 
 namespace HelpDeskAPI.Controllers
@@ -22,17 +24,71 @@ namespace HelpDeskAPI.Controllers
             try
             {
                 if (request == null ||
-                string.IsNullOrWhiteSpace(request.NomeBanco) ||
-                string.IsNullOrWhiteSpace(request.LoginOperador) ||
-                string.IsNullOrWhiteSpace(request.SenhaOperador))
+                    string.IsNullOrWhiteSpace(request.NomeBanco) ||
+                    string.IsNullOrWhiteSpace(request.LoginOperador) ||
+                    string.IsNullOrWhiteSpace(request.SenhaOperador))
                     return Unauthorized("Dados de autenticação inválidos.");
-                var response = await auth.AutenticarErp(request);
+
+                var ipCliente = ObterIpCliente();
+                var response = await auth.AutenticarErp(request, ipCliente?.ToString());
+                await auth.LiberarIpTemporarioAsync(ipCliente);
+
                 return Ok(response);
             }
-            catch (Exception ex)
+            catch (UnauthorizedAccessException ex) { Console.Error.WriteLine($"[ERRO AUTH] {ex}"); return Unauthorized(ex.Message); }
+            catch (Exception ex) { Console.Error.WriteLine($"[ERRO AUTH] {ex}"); return StatusCode(500, "Erro interno ao autenticar."); }
+        }
+        [HttpPost("Printer")]
+        public async Task<IActionResult> AutenticarPrinter([FromServices] IAuth auth, [FromBody] AuthPrinterRequest request)
+        {
+            try
             {
-                return BadRequest(ex.Message);
+                if (request == null ||
+                    string.IsNullOrWhiteSpace(request.NomeBanco) ||
+                    string.IsNullOrWhiteSpace(request.Cnpj))
+                {
+                    return Unauthorized("Dados de autenticação inválidos.");
+                }
+
+                var response = await auth.AutenticarPrinter(request);
+
+                // Libera o IP real do restaurante no ipset por 12 horas
+                await auth.LiberarIpTemporarioAsync(ObterIpCliente());
+
+                return Ok(response);
             }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Unauthorized(ex.Message);
+            }
+            catch
+            {
+                return StatusCode(500, "Erro interno ao autenticar printer.");
+            }
+        }
+
+        private IPAddress? ObterIpCliente()
+        {
+            if (Request.Headers.TryGetValue("CF-Connecting-IP", out var cfIp) &&
+                IPAddress.TryParse(cfIp.FirstOrDefault(), out var parsedCf))
+            {
+                return parsedCf;
+            }
+
+            if (Request.Headers.TryGetValue("X-Forwarded-For", out var fwdIp))
+            {
+                string? primeiroIp = fwdIp.FirstOrDefault()?.Split(',')[0].Trim();
+                if (IPAddress.TryParse(primeiroIp, out var parsedFwd) && !IPAddress.IsLoopback(parsedFwd))
+                    return parsedFwd;
+            }
+
+            if (Request.Headers.TryGetValue("X-Real-IP", out var realIp) &&
+                IPAddress.TryParse(realIp.FirstOrDefault(), out var parsedReal) && !IPAddress.IsLoopback(parsedReal))
+            {
+                return parsedReal;
+            }
+
+            return HttpContext.Connection.RemoteIpAddress;
         }
     }
 }
