@@ -1,18 +1,22 @@
 ﻿using Dapper;
 using HelpDeskAPI.DAO.Interface;
 using HelpDeskAPI.Models;
+using HelpDeskAPI.Services;
 using Microsoft.Data.SqlClient;
 using System;
 using System.Data;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace HelpDeskAPI.DAO.Repository
 {
     public class AuthRepository : IAuth
     {
+        private static readonly SemaphoreSlim _semaforoVpn = new(1, 1);
+
         public async Task<AuthErpResponse> AutenticarErp(AuthErpRequest request, string? ipCliente = null)
         {
             try
@@ -31,8 +35,9 @@ namespace HelpDeskAPI.DAO.Repository
                 string loginSqlBanco = string.Empty;
                 string senhaSqlBanco = string.Empty;
                 string chaveDados = string.Empty;
+                byte tipoAcesso = 0; // 0 = Legado (33208), 1 = IP Fixo (33210), 2 = VPN WireGuard (10.83.119.30,33210)
 
-                // 1. Busca no DB_Auth as credenciais isoladas e a ChaveDados exclusiva do banco
+                // 1. Busca no DB_Auth as credenciais isoladas, ChaveDados e TipoAcesso
                 using (var connAuth = new SqlConnection(gatewayConn))
                 using (var cmd = new SqlCommand("dbo.sp_ObterCredenciais", connAuth))
                 {
@@ -47,7 +52,23 @@ namespace HelpDeskAPI.DAO.Repository
                     loginSqlBanco = reader["LoginSQL"].ToString()!;
                     senhaSqlBanco = reader["SenhaSQL"].ToString()!;
                     chaveDados = reader["ChaveDados"]?.ToString() ?? string.Empty;
+
+                    // Lê TipoAcesso se existir na procedure, ou usa usaVPN como fallback
+                    if (HasColumn(reader, "TipoAcesso") && reader["TipoAcesso"] != DBNull.Value)
+                        tipoAcesso = Convert.ToByte(reader["TipoAcesso"]);
+                    else if (HasColumn(reader, "usaVPN") && reader["usaVPN"] != DBNull.Value && Convert.ToBoolean(reader["usaVPN"]))
+                        tipoAcesso = 2;
                 }
+
+                // Define o endereço interno (para a API validar o usuário) e o externo (para o ERP conectar)
+                bool estaNoNovoContainer = (tipoAcesso == 1 || tipoAcesso == 2);
+                string dataSourceInternoApi = estaNoNovoContainer ? "10.83.119.30,33210" : "10.60.123.10,33208";
+                string servidorRetornoErp = tipoAcesso switch
+                {
+                    1 => "api.lbsystemsoftware.com.br,33210",
+                    2 => "10.83.119.30,33210",
+                    _ => "api.lbsystemsoftware.com.br,33208"
+                };
 
                 // 2. Verifica PRIMEIRO se é um técnico homologado do Suporte no CRM (TB_TERMINAL_SUPORTE + TB_OPERADOR)
                 bool ehSuporteAutorizado = false;
@@ -84,24 +105,23 @@ namespace HelpDeskAPI.DAO.Repository
                     {
                         ehSuporteAutorizado = true;
 
-                        // Grava trilha de auditoria do acesso do suporte no CRM
                         await connCrm.ExecuteAsync(@"
                     INSERT INTO TB_LOG_ACESSOSUPORTE (IDOPERADOR, ID_Terminal, NMBanco, IP_Origem, DT_Acesso)
                     VALUES (@IdOperador, @IdTerminal, @Banco, @Ip, GETDATE())",
                             new
                             {
-                                IdOperador = dadosSuporte.Value.IdOperador,
-                                IdTerminal = dadosSuporte.Value.IdTerminal,
+                                dadosSuporte.Value.IdOperador,
+                                dadosSuporte.Value.IdTerminal,
                                 Banco = nmBanco,
                                 Ip = ipCliente
                             });
                     }
                 }
 
-                // 3. Se NÃO for suporte homologado, valida como Cliente (Usuário + Terminal via HwidHash OU NR_Serial)
+                // 3. Se NÃO for suporte homologado, valida como Cliente (apontando para o servidor correto do cliente!)
                 if (!ehSuporteAutorizado)
                 {
-                    string connCliente = $"Data Source=10.60.123.10,33208;Initial Catalog={nmBanco};" +
+                    string connCliente = $"Data Source={dataSourceInternoApi};Initial Catalog={nmBanco};" +
                                          $"User ID={loginSqlBanco};Password={senhaSqlBanco};" +
                                          $"Persist Security Info=False;Encrypt=True;TrustServerCertificate=True;";
 
@@ -149,13 +169,28 @@ namespace HelpDeskAPI.DAO.Repository
                     }
                 }
 
-                // 4. Devolve as credenciais isoladas + ChaveDados + flag EhSuporte
+                // 4. Se o cliente usa VPN (TipoAcesso == 2), provisiona ou recupera a chave exclusiva do terminal
+                string configuracaoVpn = string.Empty;
+                if (tipoAcesso == 2)
+                {
+                    string identificadorMaquina = !string.IsNullOrWhiteSpace(hashTerminal) ? hashTerminal : serialLegado;
+                    if (string.IsNullOrWhiteSpace(identificadorMaquina))
+                        throw new UnauthorizedAccessException("Identificador de hardware obrigatório para conexão via VPN.");
+
+                    using var connAuthVpn = new SqlConnection(gatewayConn);
+                    await connAuthVpn.OpenAsync();
+                    configuracaoVpn = await ObterOuProvisionarVpnAsync(connAuthVpn, nmBanco, identificadorMaquina);
+                }
+
                 return new AuthErpResponse
                 {
                     LoginSQL = loginSqlBanco,
                     SenhaSQL = senhaSqlBanco,
                     ChaveDados = chaveDados,
-                    EhSuporte = ehSuporteAutorizado
+                    EhSuporte = ehSuporteAutorizado,
+                    UsaVPN = (tipoAcesso == 2),
+                    ServidorSQL = servidorRetornoErp,
+                    ConfiguracaoVpn = configuracaoVpn
                 };
             }
             catch (UnauthorizedAccessException ex)
@@ -167,6 +202,67 @@ namespace HelpDeskAPI.DAO.Repository
             {
                 Console.Error.WriteLine($"[ERRO AUTH] {ex}");
                 throw new Exception("Erro interno ao validar autenticação.");
+            }
+        }
+
+        private static bool HasColumn(IDataRecord reader, string columnName)
+        {
+            for (int i = 0; i < reader.FieldCount; i++)
+            {
+                if (reader.GetName(i).Equals(columnName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private async Task<string> ObterOuProvisionarVpnAsync(SqlConnection connAuth, string nomeBanco, string hwidHash)
+        {
+            string? confExistente = await connAuth.QueryFirstOrDefaultAsync<string>(
+                "dbo.sp_ObterTerminalVPN",
+                new { NomeBanco = nomeBanco, HwidHash = hwidHash },
+                commandType: CommandType.StoredProcedure);
+
+            if (!string.IsNullOrWhiteSpace(confExistente))
+                return confExistente;
+
+            await _semaforoVpn.WaitAsync();
+            try
+            {
+                confExistente = await connAuth.QueryFirstOrDefaultAsync<string>(
+                    "dbo.sp_ObterTerminalVPN",
+                    new { NomeBanco = nomeBanco, HwidHash = hwidHash },
+                    commandType: CommandType.StoredProcedure);
+
+                if (!string.IsNullOrWhiteSpace(confExistente))
+                    return confExistente;
+
+                int offset = await connAuth.ExecuteScalarAsync<int>(
+                    "dbo.sp_ProximoIdTerminalVPN",
+                    commandType: CommandType.StoredProcedure);
+
+                int terceiroOcteto = offset / 254;
+                int quartoOcteto = (offset % 254) + 1;
+                string novoIpVpn = $"10.100.{terceiroOcteto}.{quartoOcteto}";
+
+                var (publicKey, novaConf) = WireGuardProvisioner.GerarERegistrarTerminal(novoIpVpn);
+
+                await connAuth.ExecuteAsync(
+                    "dbo.sp_SalvarTerminalVPN",
+                    new
+                    {
+                        NomeBanco = nomeBanco,
+                        HwidHash = hwidHash,
+                        IpVpn = novoIpVpn,
+                        PublicKey = publicKey,
+                        ConfiguracaoConf = novaConf
+                    },
+                    commandType: CommandType.StoredProcedure);
+
+                return novaConf;
+            }
+            finally
+            {
+                _semaforoVpn.Release();
             }
         }
 

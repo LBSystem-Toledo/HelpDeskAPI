@@ -20,7 +20,10 @@
     {
         public string LoginSQL { get; set; } = string.Empty;
         public string SenhaSQL { get; set; } = string.Empty;
-        public string ChaveDados { get; set; } = string.Empty; // Chave AES exclusiva daquele cliente
+        public string ChaveDados { get; set; } = string.Empty;
         public bool EhSuporte { get; set; } = false;
+        public bool UsaVPN { get; set; } = false;
+        public string ServidorSQL { get; set; } = "api.lbsystemsoftware.com.br,33208";
+        public string ConfiguracaoVpn { get; set; } = string.Empty;
     }
 }
