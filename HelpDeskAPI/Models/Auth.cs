@@ -7,6 +7,7 @@
         public string SenhaOperador { get; set; } = string.Empty;
         public string HashTerminal { get; set; } = string.Empty;
         public string SerialLegado { get; set; } = string.Empty;
+        public bool ModoDebug { get; set; } = false;
     }
 
     public class AuthPrinterRequest

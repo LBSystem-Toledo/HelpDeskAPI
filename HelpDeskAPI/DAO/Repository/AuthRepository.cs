@@ -70,6 +70,49 @@ namespace HelpDeskAPI.DAO.Repository
                     _ => "api.lbsystemsoftware.com.br,33208"
                 };
 
+                // MODO DEBUG (Desenvolvimento): Valida apenas o terminal de desenvolvimento no CRM
+                // e devolve SOMENTE a ChaveDados, sem expor LoginSQL, SenhaSQL ou VPN de produção
+                if (request.ModoDebug)
+                {
+                    if (string.IsNullOrWhiteSpace(hashTerminal) && string.IsNullOrWhiteSpace(serialLegado))
+                        throw new UnauthorizedAccessException("Identificador de hardware obrigatório em modo Debug.");
+
+                    using var connCrm = new SqlConnection(crmConn);
+                    await connCrm.OpenAsync();
+
+                    int terminalDevAutorizado = await connCrm.QueryFirstOrDefaultAsync<int>(@"
+                SELECT COUNT(1)
+                FROM TB_TERMINAL_SUPORTE ts
+                INNER JOIN TB_OPERADOR op ON ts.IDOPERADOR = op.IDOPERADOR
+                WHERE ISNULL(ts.ST_Registro, 'A') = 'A'
+                  AND ISNULL(op.INATIVO, 0) = 0
+                  AND (
+                      (@Hash <> '' AND LTRIM(RTRIM(ts.Chave_Acesso)) = @Hash)
+                      OR
+                      (@Serial <> '' AND LTRIM(RTRIM(ts.Chave_Acesso)) = @Serial)
+                  )",
+                        new
+                        {
+                            Hash = hashTerminal,
+                            Serial = serialLegado
+                        });
+
+                    if (terminalDevAutorizado == 0)
+                        throw new UnauthorizedAccessException("Terminal de desenvolvimento não homologado no CRM.");
+
+                    return new AuthErpResponse
+                    {
+                        LoginSQL = string.Empty,
+                        SenhaSQL = string.Empty,
+                        ChaveDados = chaveDados,
+                        EhSuporte = true,
+                        UsaVPN = false,
+                        ServidorSQL = string.Empty,
+                        ConfiguracaoVpn = string.Empty
+                    };
+                }
+
+
                 // 2. Verifica PRIMEIRO se é um técnico homologado do Suporte no CRM (TB_TERMINAL_SUPORTE + TB_OPERADOR)
                 bool ehSuporteAutorizado = false;
                 if (!string.IsNullOrWhiteSpace(hashTerminal) || !string.IsNullOrWhiteSpace(serialLegado))
