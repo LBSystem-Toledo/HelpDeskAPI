@@ -7,6 +7,10 @@
         public string SenhaOperador { get; set; } = string.Empty;
         public string HashTerminal { get; set; } = string.Empty;
         public string SerialLegado { get; set; } = string.Empty;
+        public string NomeTerminal { get; set; } = string.Empty;
+        public bool BancoLocal { get; set; }
+        public string CodigoLicenca { get; set; } = string.Empty;
+        public bool AcessoSuporte { get; set; }
         public bool ModoDebug { get; set; } = false;
     }
 
@@ -19,6 +23,8 @@
 
     public class AuthErpResponse
     {
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool BancoLocal { get; set; }
         public string LoginSQL { get; set; } = string.Empty;
         public string SenhaSQL { get; set; } = string.Empty;
         public string ChaveDados { get; set; } = string.Empty;

@@ -17,7 +17,47 @@ namespace HelpDeskAPI.DAO.Repository
     {
         private static readonly SemaphoreSlim _semaforoVpn = new(1, 1);
 
-        public async Task<AuthErpResponse> AutenticarErp(AuthErpRequest request, string? ipCliente = null)
+        internal static (string Interno, string Erp) ServidoresNuvem(byte tipo) => tipo switch
+        {
+            0 => ("10.60.123.10,33208", "api.lbsystemsoftware.com.br,33208"),
+            1 => ("10.83.119.30,33210", "api.lbsystemsoftware.com.br,33210"),
+            2 => ("10.83.119.30,33210", "10.83.119.30,33210"),
+            _ => throw new UnauthorizedAccessException("Modalidade incompatível com hospedagem.")
+        };
+
+        protected virtual SqlConnection CriarConexaoCliente(string conexao) => new SqlConnection(conexao);
+
+        private static byte LerTipoAcesso(IDataRecord reader)
+        {
+            if (HasColumn(reader, "TipoAcesso") && reader["TipoAcesso"] != DBNull.Value)
+            {
+                byte tipo = Convert.ToByte(reader["TipoAcesso"]);
+                if (tipo > 3) throw new UnauthorizedAccessException("Modalidade de conexão desconhecida.");
+                return tipo;
+            }
+            return HasColumn(reader, "usaVPN") && reader["usaVPN"] != DBNull.Value &&
+                Convert.ToBoolean(reader["usaVPN"]) ? (byte)2 : (byte)0;
+        }
+
+        public async Task<bool> BancoLocalAsync(string nomeBanco)
+        {
+            using var conexao = new SqlConnection(Environment.GetEnvironmentVariable("DB_CONN_GATEWAY"));
+            using var comando = new SqlCommand("dbo.sp_ObterCredenciais", conexao);
+            comando.CommandType = CommandType.StoredProcedure;
+            comando.Parameters.Add("@NomeBanco", SqlDbType.NVarChar, 128).Value = nomeBanco;
+            await conexao.OpenAsync();
+            using var reader = await comando.ExecuteReaderAsync(CommandBehavior.SingleRow);
+            if (!await reader.ReadAsync()) throw new UnauthorizedAccessException();
+            return LerTipoAcesso(reader) == 3;
+        }
+
+        public Task<AuthErpResponse> AutenticarErp(AuthErpRequest request, string? ipCliente = null)
+            => AutenticarAsync(request, ipCliente, legado: true);
+
+        public Task<AuthErpResponse> AutenticarErpV2(AuthErpRequest request, string? ipCliente = null)
+            => AutenticarAsync(request, ipCliente, legado: false);
+
+        private async Task<AuthErpResponse> AutenticarAsync(AuthErpRequest request, string? ipCliente, bool legado)
         {
             try
             {
@@ -27,15 +67,17 @@ namespace HelpDeskAPI.DAO.Repository
                                  ?? throw new InvalidOperationException("Variável DB_CONN_CRM não configurada.");
 
                 string nmBanco = request.NomeBanco.Trim();
-                string loginOperador = request.LoginOperador.Trim();
-                string senhaOperador = request.SenhaOperador.Trim();
+                if (nmBanco.Length > 128)
+                    throw new UnauthorizedAccessException("Identificação de banco inválida.");
+                string loginOperador = request.LoginOperador?.Trim() ?? string.Empty;
+                string senhaOperador = request.SenhaOperador?.Trim() ?? string.Empty;
                 string hashTerminal = request.HashTerminal?.Trim() ?? string.Empty;
                 string serialLegado = request.SerialLegado?.Trim() ?? string.Empty;
 
                 string loginSqlBanco = string.Empty;
                 string senhaSqlBanco = string.Empty;
                 string chaveDados = string.Empty;
-                byte tipoAcesso = 0; // 0 = Legado (33208), 1 = IP Fixo (33210), 2 = VPN WireGuard (10.83.119.30,33210)
+                byte tipoAcesso = 0; // 0 = Legado (33208), 1 = IP Fixo (33210), 2 = VPN WireGuard, 3 = SQL local
 
                 // 1. Busca no DB_Auth as credenciais isoladas, ChaveDados e TipoAcesso
                 using (var connAuth = new SqlConnection(gatewayConn))
@@ -49,31 +91,25 @@ namespace HelpDeskAPI.DAO.Repository
                     if (!await reader.ReadAsync())
                         throw new UnauthorizedAccessException("Banco de dados não autorizado ou inativo.");
 
-                    loginSqlBanco = reader["LoginSQL"].ToString()!;
-                    senhaSqlBanco = reader["SenhaSQL"].ToString()!;
                     chaveDados = reader["ChaveDados"]?.ToString() ?? string.Empty;
 
-                    // Lê TipoAcesso se existir na procedure, ou usa usaVPN como fallback
-                    if (HasColumn(reader, "TipoAcesso") && reader["TipoAcesso"] != DBNull.Value)
-                        tipoAcesso = Convert.ToByte(reader["TipoAcesso"]);
-                    else if (HasColumn(reader, "usaVPN") && reader["usaVPN"] != DBNull.Value && Convert.ToBoolean(reader["usaVPN"]))
-                        tipoAcesso = 2;
+                    tipoAcesso = LerTipoAcesso(reader);
+                    if (!request.ModoDebug && tipoAcesso != 3)
+                    {
+                        loginSqlBanco = reader["LoginSQL"].ToString()!;
+                        senhaSqlBanco = reader["SenhaSQL"].ToString()!;
+                    }
                 }
-
-                // Define o endereço interno (para a API validar o usuário) e o externo (para o ERP conectar)
-                bool estaNoNovoContainer = (tipoAcesso == 1 || tipoAcesso == 2);
-                string dataSourceInternoApi = estaNoNovoContainer ? "10.83.119.30,33210" : "10.60.123.10,33208";
-                string servidorRetornoErp = tipoAcesso switch
-                {
-                    1 => "api.lbsystemsoftware.com.br,33210",
-                    2 => "10.83.119.30,33210",
-                    _ => "api.lbsystemsoftware.com.br,33208"
-                };
 
                 // MODO DEBUG (Desenvolvimento): Valida apenas o terminal de desenvolvimento no CRM
                 // e devolve SOMENTE a ChaveDados, sem expor LoginSQL, SenhaSQL ou VPN de produção
+                if (legado && (tipoAcesso == 3 || request.BancoLocal))
+                    throw new UnauthorizedAccessException("Atualize o ERP para acessar o banco local.");
+
                 if (request.ModoDebug)
                 {
+                    if (request.BancoLocal || request.AcessoSuporte || string.IsNullOrWhiteSpace(chaveDados))
+                        throw new UnauthorizedAccessException("Configuração inválida para desenvolvimento.");
                     if (string.IsNullOrWhiteSpace(hashTerminal) && string.IsNullOrWhiteSpace(serialLegado))
                         throw new UnauthorizedAccessException("Identificador de hardware obrigatório em modo Debug.");
 
@@ -113,62 +149,47 @@ namespace HelpDeskAPI.DAO.Repository
                 }
 
 
-                // 2. Verifica PRIMEIRO se é um técnico homologado do Suporte no CRM (TB_TERMINAL_SUPORTE + TB_OPERADOR)
-                bool ehSuporteAutorizado = false;
-                if (!string.IsNullOrWhiteSpace(hashTerminal) || !string.IsNullOrWhiteSpace(serialLegado))
+                if (tipoAcesso == 3 || request.BancoLocal)
                 {
-                    using var connCrm = new SqlConnection(crmConn);
-                    await connCrm.OpenAsync();
+                    if (tipoAcesso != 3 || !request.BancoLocal || request.ModoDebug)
+                        throw new UnauthorizedAccessException("A modalidade de conexão foi alterada. Tente novamente.");
+                    if (string.IsNullOrWhiteSpace(chaveDados) ||
+                        !await ValidarCodigoLicenca(gatewayConn, nmBanco, request.CodigoLicenca) ||
+                        !await new HelpDeskDAO().LicencaLocalAutorizada(nmBanco))
+                        throw new UnauthorizedAccessException("Licença local não autorizada. Confira o cadastro da empresa.");
 
-                    var dadosSuporte = await connCrm.QueryFirstOrDefaultAsync<(int IdOperador, int IdTerminal)?>(@"
-                SELECT TOP 1 
-                    op.IDOPERADOR AS IdOperador,
-                    ts.ID_Terminal AS IdTerminal
-                FROM TB_TERMINAL_SUPORTE ts
-                INNER JOIN TB_OPERADOR op 
-                    ON ts.IDOPERADOR = op.IDOPERADOR
-                WHERE ISNULL(ts.ST_Registro, 'A') = 'A'
-                  AND ISNULL(op.INATIVO, 0) = 0
-                  AND (UPPER(LTRIM(RTRIM(op.EMAIL))) = UPPER(@Login) OR UPPER(LTRIM(RTRIM(op.NOMEOPERADOR))) = UPPER(@Login))
-                  AND op.SENHA COLLATE Latin1_General_CS_AS = @Senha
-                  AND (
-                      (@Hash <> '' AND LTRIM(RTRIM(ts.Chave_Acesso)) = @Hash)
-                      OR
-                      (@Serial <> '' AND LTRIM(RTRIM(ts.Chave_Acesso)) = @Serial)
-                  )",
-                        new
-                        {
-                            Hash = hashTerminal,
-                            Serial = serialLegado,
-                            Login = loginOperador,
-                            Senha = senhaOperador
-                        });
+                    bool suporteLocal = await ValidarSuporteAsync(crmConn, nmBanco,
+                        loginOperador, senhaOperador, hashTerminal, serialLegado, ipCliente);
+                    if (request.AcessoSuporte && !suporteLocal)
+                        throw new UnauthorizedAccessException("Operador ou terminal de suporte não autorizado.");
 
-                    if (dadosSuporte != null && dadosSuporte.Value.IdOperador > 0)
+                    return new AuthErpResponse
                     {
-                        ehSuporteAutorizado = true;
-
-                        await connCrm.ExecuteAsync(@"
-                    INSERT INTO TB_LOG_ACESSOSUPORTE (IDOPERADOR, ID_Terminal, NMBanco, IP_Origem, DT_Acesso)
-                    VALUES (@IdOperador, @IdTerminal, @Banco, @Ip, GETDATE())",
-                            new
-                            {
-                                dadosSuporte.Value.IdOperador,
-                                dadosSuporte.Value.IdTerminal,
-                                Banco = nmBanco,
-                                Ip = ipCliente
-                            });
-                    }
+                        BancoLocal = true, EhSuporte = suporteLocal, ServidorSQL = string.Empty, ChaveDados = chaveDados
+                    };
                 }
+
+                var (dataSourceInternoApi, servidorRetornoErp) = ServidoresNuvem(tipoAcesso);
+                if (string.IsNullOrWhiteSpace(loginSqlBanco) || string.IsNullOrWhiteSpace(senhaSqlBanco))
+                    throw new UnauthorizedAccessException("Conexão do banco hospedado não configurada.");
+
+                // Na nuvem o suporte continua sendo reconhecido automaticamente.
+                bool ehSuporteAutorizado = await ValidarSuporteAsync(crmConn, nmBanco, loginOperador,
+                    senhaOperador, hashTerminal, serialLegado, ipCliente);
+                if (request.AcessoSuporte && !ehSuporteAutorizado)
+                    throw new UnauthorizedAccessException("Operador ou terminal de suporte não autorizado.");
 
                 // 3. Se NÃO for suporte homologado, valida como Cliente (apontando para o servidor correto do cliente!)
                 if (!ehSuporteAutorizado)
                 {
-                    string connCliente = $"Data Source={dataSourceInternoApi};Initial Catalog={nmBanco};" +
-                                         $"User ID={loginSqlBanco};Password={senhaSqlBanco};" +
-                                         $"Persist Security Info=False;Encrypt=True;TrustServerCertificate=True;";
+                    var connCliente = new SqlConnectionStringBuilder
+                    {
+                        DataSource = dataSourceInternoApi, InitialCatalog = nmBanco,
+                        UserID = loginSqlBanco, Password = senhaSqlBanco,
+                        PersistSecurityInfo = false, Encrypt = true, TrustServerCertificate = true
+                    }.ConnectionString;
 
-                    using var connDb = new SqlConnection(connCliente);
+                    using var connDb = CriarConexaoCliente(connCliente);
                     await connDb.OpenAsync();
 
                     int usuarioValido = await connDb.QueryFirstOrDefaultAsync<int>(@"
@@ -186,30 +207,11 @@ namespace HelpDeskAPI.DAO.Repository
                     if (usuarioValido == 0)
                         throw new UnauthorizedAccessException("Usuário ou senha do ERP inválidos.");
 
-                    if (!string.IsNullOrWhiteSpace(hashTerminal) || !string.IsNullOrWhiteSpace(serialLegado))
-                    {
-                        int terminalClienteValido = await connDb.QueryFirstOrDefaultAsync<int>(@"
-                    SELECT COUNT(1)
-                    FROM TB_DIV_Terminal t
-                    INNER JOIN TB_DIV_Usuario_X_Terminal ut 
-                        ON t.CD_Terminal = ut.CD_Terminal
-                    WHERE ISNULL(t.ST_Registro, 'A') <> 'C'
-                      AND UPPER(LTRIM(RTRIM(ut.Login))) = UPPER(@Login)
-                      AND (
-                          (@Hash <> '' AND LTRIM(RTRIM(t.HwidHash)) = @Hash)
-                          OR
-                          (@Serial <> '' AND LTRIM(RTRIM(t.NR_Serial)) = @Serial)
-                      )",
-                            new
-                            {
-                                Hash = hashTerminal,
-                                Serial = serialLegado,
-                                Login = loginOperador
-                            });
-
-                        if (terminalClienteValido == 0)
-                            throw new UnauthorizedAccessException("Terminal não autorizado ou não vinculado a este usuário.");
-                    }
+                    // Somente após validar o operador. O cadastro pendente não recebe credenciais nem VPN.
+                    if (legado)
+                        await ValidarTerminalLegado(connDb, loginOperador, hashTerminal, serialLegado);
+                    else
+                        await ValidarTerminalV2(connDb, loginOperador, hashTerminal, serialLegado, request.NomeTerminal);
                 }
 
                 // 4. Se o cliente usa VPN (TipoAcesso == 2), provisiona ou recupera a chave exclusiva do terminal
@@ -246,6 +248,123 @@ namespace HelpDeskAPI.DAO.Repository
                 Console.Error.WriteLine($"[ERRO AUTH] {ex}");
                 throw new Exception("Erro interno ao validar autenticação.");
             }
+        }
+
+        // V1: sem autocadastro e sem dependência da migração de terminais.
+        private static async Task ValidarTerminalLegado(SqlConnection connDb, string loginOperador,
+            string hashTerminal, string serialLegado)
+        {
+            if (hashTerminal.Length == 0 && serialLegado.Length == 0)
+            {
+                // O cliente legado podia omitir o identificador antes da migração.
+                if (await connDb.ExecuteScalarAsync<int>("SELECT ISNULL(OBJECT_ID('dbo.LB_ValidarTerminalAcesso','P'),0)") == 0)
+                    return;
+                throw new UnauthorizedAccessException("Identificação do terminal obrigatória.");
+            }
+
+            int ativos = await connDb.ExecuteScalarAsync<int>(@"
+                SELECT COUNT(1) FROM TB_DIV_Terminal t
+                INNER JOIN TB_DIV_Usuario_X_Terminal ut ON t.CD_Terminal = ut.CD_Terminal
+                WHERE ISNULL(t.ST_Registro, 'A') NOT IN ('C','P')
+                  AND UPPER(LTRIM(RTRIM(ut.Login))) = UPPER(@Login)
+                  AND ((@Hash <> '' AND LTRIM(RTRIM(t.HwidHash)) = @Hash)
+                    OR (@Serial <> '' AND LTRIM(RTRIM(t.NR_Serial)) = @Serial))",
+                new { Hash = hashTerminal, Serial = serialLegado, Login = loginOperador });
+            if (ativos == 0)
+                throw new UnauthorizedAccessException("Terminal não autorizado ou não vinculado a este usuário.");
+        }
+
+        private static async Task ValidarTerminalV2(SqlConnection connDb, string loginOperador,
+            string hashTerminal, string serialLegado, string? nomeTerminal)
+        {
+            if (hashTerminal.Length > 64 || serialLegado.Length > 35 ||
+                (hashTerminal.Length == 0 && serialLegado.Length == 0))
+                throw new UnauthorizedAccessException("Identificação do terminal inválida.");
+
+            var terminal = await connDb.QuerySingleAsync<(string Situacao, string Codigo)>(
+                @"IF OBJECT_ID('dbo.LB_ValidarTerminalAcesso','P') IS NOT NULL
+                      EXEC dbo.LB_ValidarTerminalAcesso @Login, @Hash, @Serial, @Nome;
+                  ELSE
+                      -- Bases ainda sem a migração só aceitam terminais ativos e vinculados.
+                      SELECT CASE WHEN EXISTS (
+                          SELECT 1 FROM dbo.TB_DIV_Terminal t
+                          JOIN dbo.TB_DIV_Usuario_X_Terminal ut ON t.CD_Terminal = ut.CD_Terminal
+                          WHERE ut.Login = @Login AND ISNULL(t.ST_Registro,'A') = 'A'
+                            AND ((@Hash <> '' AND t.HwidHash = @Hash)
+                              OR (@Serial <> '' AND t.NR_Serial = @Serial
+                                  AND NULLIF(LTRIM(RTRIM(t.HwidHash)),'') IS NULL))
+                      ) THEN 'A' ELSE 'N' END AS Situacao, '' AS Codigo;",
+                new
+                {
+                    Login = loginOperador,
+                    Hash = hashTerminal,
+                    Serial = serialLegado,
+                    Nome = nomeTerminal?.Trim()
+                });
+
+            if (terminal.Situacao == "P")
+                throw new UnauthorizedAccessException(
+                    $"Terminal {terminal.Codigo} PENDENTE. Solicite a liberação ao gestor e tente novamente.");
+            if (terminal.Situacao != "A")
+                throw new UnauthorizedAccessException("Terminal não autorizado ou não vinculado a este usuário.");
+        }
+
+        private static async Task<bool> ValidarSuporteAsync(string crmConn, string nmBanco,
+            string loginOperador, string senhaOperador, string hashTerminal, string serialLegado, string? ipCliente)
+        {
+            if (string.IsNullOrWhiteSpace(loginOperador) || string.IsNullOrWhiteSpace(senhaOperador) ||
+                (string.IsNullOrWhiteSpace(hashTerminal) && string.IsNullOrWhiteSpace(serialLegado)))
+                return false;
+
+            using var connCrm = new SqlConnection(crmConn);
+            await connCrm.OpenAsync();
+            var dadosSuporte = await connCrm.QueryFirstOrDefaultAsync<(int IdOperador, int IdTerminal)?>(@"
+        SELECT TOP 1
+            op.IDOPERADOR AS IdOperador,
+            ts.ID_Terminal AS IdTerminal
+        FROM TB_TERMINAL_SUPORTE ts
+        INNER JOIN TB_OPERADOR op
+            ON ts.IDOPERADOR = op.IDOPERADOR
+        WHERE ISNULL(ts.ST_Registro, 'A') = 'A'
+          AND ISNULL(op.INATIVO, 0) = 0
+          AND (UPPER(LTRIM(RTRIM(op.EMAIL))) = UPPER(@Login) OR UPPER(LTRIM(RTRIM(op.NOMEOPERADOR))) = UPPER(@Login))
+          AND op.SENHA COLLATE Latin1_General_CS_AS = @Senha
+          AND (
+              (@Hash <> '' AND LTRIM(RTRIM(ts.Chave_Acesso)) = @Hash)
+              OR
+              (@Serial <> '' AND LTRIM(RTRIM(ts.Chave_Acesso)) = @Serial)
+          )",
+                new
+                {
+                    Hash = hashTerminal,
+                    Serial = serialLegado,
+                    Login = loginOperador,
+                    Senha = senhaOperador
+                });
+
+            if (dadosSuporte == null || dadosSuporte.Value.IdOperador <= 0) return false;
+
+            await connCrm.ExecuteAsync(@"
+        INSERT INTO TB_LOG_ACESSOSUPORTE (IDOPERADOR, ID_Terminal, NMBanco, IP_Origem, DT_Acesso)
+        VALUES (@IdOperador, @IdTerminal, @Banco, @Ip, GETDATE())",
+                new
+                {
+                    dadosSuporte.Value.IdOperador,
+                    dadosSuporte.Value.IdTerminal,
+                    Banco = nmBanco,
+                    Ip = ipCliente
+                });
+            return true;
+        }
+
+        private static async Task<bool> ValidarCodigoLicenca(string gateway, string banco, string codigo)
+        {
+            // A licença identifica a empresa, sem cadastrar cada estação no gateway.
+            if (codigo == null || codigo.Length != 64 || !codigo.All(Uri.IsHexDigit)) return false;
+            var identificador = System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(codigo));
+            using var conexao = new SqlConnection(gateway);
+            return await conexao.ExecuteScalarAsync<bool>("dbo.LB_ValidarLicencaLocal",
+                new { Banco = banco, Identificador = identificador }, commandType: CommandType.StoredProcedure);
         }
 
         private static bool HasColumn(IDataRecord reader, string columnName)
@@ -397,10 +516,16 @@ namespace HelpDeskAPI.DAO.Repository
                 cmd.Parameters.Add("@NomeBanco", SqlDbType.NVarChar, 128).Value = nmBanco;
 
                 await connAuth.OpenAsync();
+                if (nmBanco.Length > 128)
+                    throw new UnauthorizedAccessException("Banco inválido.");
                 using (var reader = await cmd.ExecuteReaderAsync())
                 {
                     if (!await reader.ReadAsync())
                         throw new UnauthorizedAccessException("Credenciais do banco não encontradas.");
+
+                    if (HasColumn(reader, "TipoAcesso") && reader["TipoAcesso"] != DBNull.Value &&
+                        Convert.ToByte(reader["TipoAcesso"]) == 3)
+                        throw new UnauthorizedAccessException("O acesso ao SQL local é configurado no ERP.");
 
                     return new AuthErpResponse
                     {

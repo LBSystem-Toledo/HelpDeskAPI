@@ -23,6 +23,40 @@ namespace HelpDeskAPI.DAO.Repository
         readonly string connLbSystem = Environment.GetEnvironmentVariable("DB_CONN_LBSYSTEM");
         readonly string connLbSystemBrasil = Environment.GetEnvironmentVariable("DB_CONN_LBSYSTEMBRASIL");
 
+        internal async Task<bool> LicencaLocalAutorizada(string banco)
+        {
+            using TConexao conexao = new(connCrm);
+            if (!await conexao.OpenConnectionAsync()) return false;
+            var cliente = await conexao._conexao.QuerySingleOrDefaultAsync<Cliente>(@"
+                SELECT a.NRDOC, b.NRDOC AS DocParceiro
+                FROM TB_CLIENTE a JOIN TB_PARCEIRO b ON b.IDPARCEIRO = a.IDPARCEIRO
+                WHERE ISNULL(a.INATIVO, 0) = 0 AND a.NMBANCO = @banco", new { banco });
+            return cliente != null && !string.IsNullOrWhiteSpace(cliente.NrDoc)
+                && string.IsNullOrEmpty(await ConsultarSituacaoFinanceira(cliente));
+        }
+
+        private async Task<string> ConsultarSituacaoFinanceira(Cliente cliente)
+        {
+            //Verificar financeiro em aberto
+            var sql = new StringBuilder();
+            sql.AppendLine("select 1 from vtb_fin_parcela a ");
+            sql.AppendLine("inner join vtb_fin_clifor b ");
+            sql.AppendLine("on a.cd_clifor = b.cd_clifor ");
+            sql.AppendLine("inner join tb_fin_duplicata c ");
+            sql.AppendLine("on a.cd_empresa = c.cd_empresa ");
+            sql.AppendLine("and a.nr_lancto = c.nr_lancto ");
+            sql.AppendLine("where isnull(c.st_registro, 'A') <> 'C' ");
+            sql.AppendLine("and isnull(a.st_registro, 'A') in('A', 'P') ");
+            sql.AppendLine("and convert(datetime, floor(convert(decimal(30,10), dateadd(day, 5, a.dt_vencto)))) < convert(datetime, floor(convert(decimal(30,10), getdate()))) ");
+            sql.AppendLine("and REPLACE(REPLACE(REPLACE(REPLACE(case when b.tp_pessoa = 'F' then b.nr_cpf else b.nr_cgc end, ',',''), '.', ''), '/', ''), '-', '') = @cnpj_cliente");
+            using (TConexao conexaoLB = new(cliente.DocParceiro.SoNumero().Equals("33417083000178") ? connLbSystem : connLbSystemBrasil))
+            {
+                if (await conexaoLB.OpenConnectionAsync())
+                    return await conexaoLB._conexao.ExecuteScalarAsync<string>(sql.ToString(), new { cnpj_cliente = cliente.NrDoc.SoNumero() });
+                return "8";
+            }
+        }
+
         public async Task<TChaveLic> CalcularSerial(string cnpj_cliente,
                                                     string dt_servidor,
                                                     int diasvalidade)
@@ -45,24 +79,7 @@ namespace HelpDeskAPI.DAO.Repository
                     var cliente = await conexao._conexao.QueryFirstOrDefaultAsync<Cliente>(sql.ToString(), new { cnpj_cliente });
                     if (cliente != null)
                     {
-                        //Verificar financeiro em aberto
-                        sql.Clear();
-                        sql.AppendLine("select 1 from vtb_fin_parcela a ");
-                        sql.AppendLine("inner join vtb_fin_clifor b ");
-                        sql.AppendLine("on a.cd_clifor = b.cd_clifor ");
-                        sql.AppendLine("inner join tb_fin_duplicata c ");
-                        sql.AppendLine("on a.cd_empresa = c.cd_empresa ");
-                        sql.AppendLine("and a.nr_lancto = c.nr_lancto ");
-                        sql.AppendLine("where isnull(c.st_registro, 'A') <> 'C' ");
-                        sql.AppendLine("and isnull(a.st_registro, 'A') in('A', 'P') ");
-                        sql.AppendLine("and convert(datetime, floor(convert(decimal(30,10), dateadd(day, 5, a.dt_vencto)))) < convert(datetime, floor(convert(decimal(30,10), getdate()))) ");
-                        sql.AppendLine("and REPLACE(REPLACE(REPLACE(REPLACE(case when b.tp_pessoa = 'F' then b.nr_cpf else b.nr_cgc end, ',',''), '.', ''), '/', ''), '-', '') = @cnpj_cliente");
-                        using (TConexao conexaoLB = new(cliente.DocParceiro.SoNumero().Equals("33417083000178") ? connLbSystem : connLbSystemBrasil))
-                        {
-                            if (await conexaoLB.OpenConnectionAsync())
-                                retorno.Status = await conexaoLB._conexao.ExecuteScalarAsync<string>(sql.ToString(), new { cnpj_cliente = cliente.NrDoc.SoNumero() });
-                            else retorno.Status = "8";
-                        }
+                        retorno.Status = await ConsultarSituacaoFinanceira(cliente);
                         //Calcular chave de acesso
                         if (string.IsNullOrEmpty(retorno.Status))
                         {

@@ -18,6 +18,16 @@ namespace HelpDeskAPI.Controllers
         {
             return Ok("AuthController is running.");
         }
+        [HttpPost("Modalidade")]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<IActionResult> Modalidade([FromServices] IAuth auth, [FromBody] string banco)
+        {
+            if (string.IsNullOrWhiteSpace(banco) || banco.Length > 128) return BadRequest();
+            try { return Ok(await auth.BancoLocalAsync(banco.Trim())); }
+            catch (UnauthorizedAccessException) { return Unauthorized(); }
+            catch (Exception) { return StatusCode(503); }
+        }
+
         [HttpPost]
         public async Task<IActionResult> AutenticarErp([FromServices] IAuth auth, [FromBody] AuthErpRequest request)
         {
@@ -32,6 +42,28 @@ namespace HelpDeskAPI.Controllers
                 var ipCliente = ObterIpCliente();
                 var response = await auth.AutenticarErp(request, ipCliente?.ToString());
                 await auth.LiberarIpTemporarioAsync(ipCliente, request.NomeBanco, request.LoginOperador);
+
+                return Ok(response);
+            }
+            catch (UnauthorizedAccessException ex) { Console.Error.WriteLine($"[ERRO AUTH] {ex}"); return Unauthorized(ex.Message); }
+            catch (Exception ex) { Console.Error.WriteLine($"[ERRO AUTH] {ex}"); return StatusCode(500, "Erro interno ao autenticar."); }
+        }
+
+        [HttpPost("v2")]
+        public async Task<IActionResult> AutenticarErpV2([FromServices] IAuth auth, [FromBody] AuthErpRequest request)
+        {
+            try
+            {
+                if (request == null ||
+                    string.IsNullOrWhiteSpace(request.NomeBanco) ||
+                    ((!request.BancoLocal || request.AcessoSuporte) && (string.IsNullOrWhiteSpace(request.LoginOperador) ||
+                                              string.IsNullOrWhiteSpace(request.SenhaOperador))))
+                    return Unauthorized("Dados de autenticação inválidos.");
+
+                var ipCliente = ObterIpCliente();
+                var response = await auth.AutenticarErpV2(request, ipCliente?.ToString());
+                if (!response.BancoLocal)
+                    await auth.LiberarIpTemporarioAsync(ipCliente, request.NomeBanco, request.LoginOperador);
 
                 return Ok(response);
             }
